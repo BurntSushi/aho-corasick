@@ -553,11 +553,30 @@ impl Builder {
         let old2new = |oldsid: StateID| {
             StateID::new_unchecked(oldsid.as_usize() << stride2)
         };
-        for (oldsid, state) in nnfa.states().iter().with_state_ids() {
+        // We fill in the transition table by visiting the NFA's states in
+        // order of increasing depth. Since a state's failure transition always
+        // points at a state with a strictly smaller depth, this guarantees
+        // that the DFA row for a state's failure transition has already been
+        // completely filled in by the time we need it. That in turn lets us
+        // resolve an undefined transition with a single table lookup instead
+        // of walking the NFA's failure chain. Walking the chain takes time
+        // proportional to the depth of the state, which makes the overall
+        // construction quadratic in the total length of the patterns.
+        for &oldsid in depth_order(nnfa).iter() {
+            let state = &nnfa.states()[oldsid];
             let newsid = old2new(oldsid);
             if state.is_match() {
                 dfa.set_matches(newsid, nnfa.iter_matches(oldsid));
             }
+            // A state's failure transition points at a state with a strictly
+            // smaller depth, except for the starting states, whose failure
+            // transitions either point at DEAD or loop back to themselves. So
+            // we can only copy out of the failure state's row when that row
+            // has already been filled in, which is exactly when the failure
+            // state is strictly shallower than this one. That leaves at most
+            // the four depth zero states to resolve through the NFA.
+            let use_fail_row =
+                nnfa.states()[state.fail()].depth() < state.depth();
             sparse_iter(
                 nnfa,
                 oldsid,
@@ -578,6 +597,15 @@ impl Builder {
                             // we go through the non-contiguous NFA state
                             // transition logic. Instead, just do it ourselves.
                             oldnextsid = noncontiguous::NFA::DEAD;
+                        } else if use_fail_row {
+                            // The failure state's row is already filled in,
+                            // and it holds the same answer that walking the
+                            // failure chain would produce. So just copy it.
+                            let failsid = old2new(state.fail());
+                            let class = usize::from(class);
+                            dfa.trans[newsid.as_usize() + class] =
+                                dfa.trans[failsid.as_usize() + class];
+                            return;
                         } else {
                             oldnextsid = nnfa.next_state(
                                 Anchored::No,
@@ -627,6 +655,10 @@ impl Builder {
         let mut newsid = DFA::DEAD;
         let next_dfa_id =
             |sid: StateID| StateID::new_unchecked(sid.as_usize() + stride);
+        // The first pass assigns a DFA state ID to every NFA state and writes
+        // the rows that don't need any failure transitions. Namely, the
+        // sentinel states (whose rows are left as DEAD) and the starting
+        // states (whose transitions are all explicitly defined).
         for (oldsid, state) in nnfa.states().iter().with_state_ids() {
             if oldsid == noncontiguous::NFA::DEAD
                 || oldsid == noncontiguous::NFA::FAIL
@@ -675,31 +707,49 @@ impl Builder {
                     dfa.set_matches(unewsid, nnfa.iter_matches(oldsid));
                     dfa.set_matches(anewsid, nnfa.iter_matches(oldsid));
                 }
-                sparse_iter(
-                    nnfa,
-                    oldsid,
-                    &dfa.byte_classes,
-                    |byte, class, oldnextsid| {
-                        let class = usize::from(class);
-                        if oldnextsid == noncontiguous::NFA::FAIL {
-                            let oldnextsid =
-                                if state.fail() == noncontiguous::NFA::DEAD {
-                                    noncontiguous::NFA::DEAD
-                                } else {
-                                    nnfa.next_state(
-                                        Anchored::No,
-                                        state.fail(),
-                                        byte,
-                                    )
-                                };
-                            dfa.trans[unewsid.as_usize() + class] = oldnextsid;
-                        } else {
-                            dfa.trans[unewsid.as_usize() + class] = oldnextsid;
-                            dfa.trans[anewsid.as_usize() + class] = oldnextsid;
-                        }
-                    },
-                );
             }
+        }
+        // The second pass fills in the transitions of the remaining states,
+        // again in order of increasing depth. This is what makes resolving an
+        // undefined transition a constant time lookup into the row of the
+        // state's failure transition instead of a walk of the failure chain.
+        for &oldsid in depth_order(nnfa).iter() {
+            if oldsid == noncontiguous::NFA::DEAD
+                || oldsid == noncontiguous::NFA::FAIL
+                || oldsid == nnfa.special().start_unanchored_id
+                || oldsid == nnfa.special().start_anchored_id
+            {
+                // These four states have a depth of zero, and their rows were
+                // already filled in by the first pass.
+                continue;
+            }
+            let state = &nnfa.states()[oldsid];
+            let unewsid = remap_unanchored[oldsid];
+            let anewsid = remap_anchored[oldsid];
+            sparse_iter(
+                nnfa,
+                oldsid,
+                &dfa.byte_classes,
+                |_, class, oldnextsid| {
+                    let class = usize::from(class);
+                    if oldnextsid == noncontiguous::NFA::FAIL {
+                        let oldnextsid =
+                            if state.fail() == noncontiguous::NFA::DEAD {
+                                noncontiguous::NFA::DEAD
+                            } else {
+                                // The failure state's row is already filled
+                                // in and holds the same answer that walking
+                                // the failure chain would produce.
+                                let failsid = remap_unanchored[state.fail()];
+                                dfa.trans[failsid.as_usize() + class]
+                            };
+                        dfa.trans[unewsid.as_usize() + class] = oldnextsid;
+                    } else {
+                        dfa.trans[unewsid.as_usize() + class] = oldnextsid;
+                        dfa.trans[anewsid.as_usize() + class] = oldnextsid;
+                    }
+                },
+            );
         }
         for i in 0..dfa.state_len {
             let sid = i << stride2;
@@ -787,6 +837,21 @@ impl Builder {
         self.byte_classes = yes;
         self
     }
+}
+
+/// Returns the IDs of every state in the given NFA, ordered by increasing
+/// depth.
+///
+/// Ties are broken by state ID so that the ordering is deterministic. The
+/// sentinel states (DEAD and FAIL) and the starting states all have a depth of
+/// zero, and so they always come first.
+fn depth_order(nnfa: &noncontiguous::NFA) -> Vec<StateID> {
+    let mut order: Vec<StateID> =
+        nnfa.states().iter().with_state_ids().map(|(sid, _)| sid).collect();
+    order.sort_by_key(|&sid| {
+        (nnfa.states()[sid].depth().as_usize(), sid.as_usize())
+    });
+    order
 }
 
 /// Iterate over all possible equivalence class transitions in this state.
