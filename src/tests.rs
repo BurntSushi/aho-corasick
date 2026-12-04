@@ -1580,6 +1580,134 @@ fn regression_case_insensitive_prefilter() {
     }
 }
 
+// See: https://github.com/BurntSushi/aho-corasick/issues/191
+//
+// Building a DFA used to be quadratic in the total length of the patterns,
+// because every undefined transition walked the NFA's failure chain. This
+// checks that a long pattern builds quickly. The threshold is very generous,
+// since it only needs to catch a return to quadratic behavior. Before the fix,
+// building this pattern in a debug build took over 11 seconds.
+#[cfg(feature = "std")]
+#[test]
+fn regression_dfa_build_is_not_quadratic() {
+    use crate::{AhoCorasickBuilder, AhoCorasickKind, StartKind};
+    use std::time::Instant;
+
+    let mut pattern = alloc::vec![b'a'; 16_000];
+    pattern.push(b'b');
+    for &start_kind in &[StartKind::Unanchored, StartKind::Both] {
+        let start = Instant::now();
+        let ac = AhoCorasickBuilder::new()
+            .kind(Some(AhoCorasickKind::DFA))
+            .start_kind(start_kind)
+            .build([&pattern])
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(AhoCorasickKind::DFA, ac.kind());
+        assert!(
+            elapsed.as_secs() < 10,
+            "building a DFA for a {}-byte pattern took {:?}, which suggests \
+             DFA construction is quadratic again",
+            pattern.len(),
+            elapsed,
+        );
+        assert!(ac.is_match(&pattern));
+    }
+}
+
+// See: https://github.com/BurntSushi/aho-corasick/issues/191
+//
+// Resolving an undefined transition now copies it out of the failure state's
+// row instead of walking the failure chain. So this compares the DFA against
+// the non-contiguous NFA, which still walks the chain, over a pile of small
+// automata. The patterns share long prefixes and suffixes on purpose: that is
+// what makes the failure chains deep and the copied rows interesting.
+#[test]
+fn regression_dfa_matches_nfa_with_long_failure_chains() {
+    use crate::{
+        AhoCorasickBuilder, AhoCorasickKind, Anchored, Input, MatchKind,
+        StartKind,
+    };
+
+    // A tiny deterministic PRNG, so that this test doesn't need a dependency.
+    fn next(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+    fn below(state: &mut u64, n: usize) -> usize {
+        (next(state) % (n as u64)) as usize
+    }
+
+    let mut seed = 0x243F6A8885A308D3u64;
+    for case in 0..200 {
+        let npatterns = 1 + below(&mut seed, 4);
+        let mut patterns: alloc::vec::Vec<alloc::vec::Vec<u8>> =
+            alloc::vec::Vec::new();
+        for _ in 0..npatterns {
+            let len = 1 + below(&mut seed, 6);
+            let p: alloc::vec::Vec<u8> =
+                (0..len).map(|_| b"ab"[below(&mut seed, 2)]).collect();
+            patterns.push(p);
+        }
+        let hlen = below(&mut seed, 24);
+        let haystack: alloc::vec::Vec<u8> =
+            (0..hlen).map(|_| b"ab"[below(&mut seed, 2)]).collect();
+        for &match_kind in &[
+            MatchKind::Standard,
+            MatchKind::LeftmostFirst,
+            MatchKind::LeftmostLongest,
+        ] {
+            for &start_kind in
+                &[StartKind::Unanchored, StartKind::Anchored, StartKind::Both]
+            {
+                let build = |kind| {
+                    AhoCorasickBuilder::new()
+                        .kind(Some(kind))
+                        .match_kind(match_kind)
+                        .start_kind(start_kind)
+                        .build(patterns.iter().map(|p| p.as_slice()))
+                        .unwrap()
+                };
+                let dfa = build(AhoCorasickKind::DFA);
+                let nnfa = build(AhoCorasickKind::NoncontiguousNFA);
+                for &anchored in &[Anchored::No, Anchored::Yes] {
+                    if anchored.is_anchored() {
+                        if start_kind == StartKind::Unanchored {
+                            continue;
+                        }
+                    } else if start_kind == StartKind::Anchored {
+                        continue;
+                    }
+                    let input = Input::new(&haystack).anchored(anchored);
+                    let got: alloc::vec::Vec<_> = dfa
+                        .find_iter(input.clone())
+                        .map(|m| (m.pattern().as_usize(), m.start(), m.end()))
+                        .collect();
+                    let expected: alloc::vec::Vec<_> = nnfa
+                        .find_iter(input.clone())
+                        .map(|m| (m.pattern().as_usize(), m.start(), m.end()))
+                        .collect();
+                    assert_eq!(
+                        expected,
+                        got,
+                        "case {}: DFA and NFA disagree on {:?} with \
+                         patterns {:?}, match kind {:?}, start kind {:?} \
+                         and anchored {:?}",
+                        case,
+                        haystack,
+                        patterns,
+                        match_kind,
+                        start_kind,
+                        anchored,
+                    );
+                }
+            }
+        }
+    }
+}
+
 // See: https://github.com/BurntSushi/aho-corasick/issues/64
 //
 // This occurs when the rare byte prefilter is active.
