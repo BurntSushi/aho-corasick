@@ -1662,3 +1662,29 @@ fn regression_stream_rare_byte_prefilter() {
 
     run().unwrap()
 }
+
+/// Regression test for https://github.com/BurntSushi/aho-corasick/issues/196
+#[test]
+fn anchored_overlapping_suffixes() {
+    use crate::automaton::OverlappingState;
+
+    for kind in [
+        AhoCorasickKind::NoncontiguousNFA,
+        AhoCorasickKind::ContiguousNFA,
+        AhoCorasickKind::DFA,
+    ] {
+        let ac = AhoCorasick::builder()
+            .kind(Some(kind))
+            .start_kind(StartKind::Anchored)
+            .build(["abcd", "b", "cd", "abcde"])
+            .unwrap();
+        let input = Input::new("xabcde").span(1..6).anchored(Anchored::Yes);
+        let mut state = OverlappingState::start();
+        // Skip "b" on the way to "abcd", then skip "cd" at the same
+        // position as "abcd" when resuming the search.
+        for expected in [Some(1..5), Some(1..6), None] {
+            ac.try_find_overlapping(input.clone(), &mut state).unwrap();
+            assert_eq!(state.get_match().map(|m| m.range()), expected);
+        }
+    }
+}
