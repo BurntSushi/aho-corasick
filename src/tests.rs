@@ -1662,3 +1662,64 @@ fn regression_stream_rare_byte_prefilter() {
 
     run().unwrap()
 }
+
+fn triples(
+    matches: impl Iterator<Item = Match>,
+) -> Vec<(usize, usize, usize)> {
+    let mut matches = matches
+        .map(|m| (m.pattern().as_usize(), m.start(), m.end()))
+        .collect::<Vec<_>>();
+    matches.sort_unstable();
+    matches
+}
+
+#[test]
+fn empty_matches_are_propagated_once() {
+    let patterns = ["", "ab", "abab", "bc", ""];
+    let haystack = "abababc";
+    let mut expected = Vec::new();
+    for start in 0..=haystack.len() {
+        for (pid, pattern) in patterns.iter().enumerate() {
+            if haystack.as_bytes()[start..].starts_with(pattern.as_bytes()) {
+                expected.push((pid, start, start + pattern.len()));
+            }
+        }
+    }
+    expected.sort_unstable();
+    for kind in [
+        AhoCorasickKind::NoncontiguousNFA,
+        AhoCorasickKind::ContiguousNFA,
+        AhoCorasickKind::DFA,
+    ] {
+        for case_insensitive in [false, true] {
+            let ac = AhoCorasick::builder()
+                .kind(Some(kind))
+                .ascii_case_insensitive(case_insensitive)
+                .build(patterns)
+                .unwrap();
+            let actual = triples(ac.find_overlapping_iter(haystack));
+            assert_eq!(actual, expected, "{kind:?}, case={case_insensitive}");
+        }
+    }
+}
+
+#[test]
+fn periodic_prefixes_do_not_multiply_empty_matches() {
+    for kind in [
+        AhoCorasickKind::NoncontiguousNFA,
+        AhoCorasickKind::ContiguousNFA,
+        AhoCorasickKind::DFA,
+    ] {
+        let pattern = format!("{}c", "ab".repeat(64));
+        let haystack = "ab".repeat(128);
+        let ac = AhoCorasick::builder()
+            .kind(Some(kind))
+            .build(["", &pattern])
+            .unwrap();
+        let expected =
+            (0..=haystack.len()).map(|i| (0, i, i)).collect::<Vec<_>>();
+        let actual = triples(ac.find_overlapping_iter(&haystack));
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(actual, expected);
+    }
+}

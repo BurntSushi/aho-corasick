@@ -1293,6 +1293,12 @@ impl<'a> Compiler<'a> {
             }
             queue.push_back(t.next);
             seen.insert(t.next);
+            // Empty matches belong to every state. Add them to the depth-one
+            // states before the breadth-first traversal, so that deeper
+            // states inherit them exactly once via their failure transitions.
+            if !is_leftmost {
+                self.nfa.copy_matches(start_uid, t.next)?;
+            }
             // Under leftmost semantics, if a state immediately following
             // the start state is a match state, then we never want to
             // follow its failure transition since the failure transition
@@ -1355,19 +1361,6 @@ impl<'a> Compiler<'a> {
                 fail = self.nfa.follow_transition(fail, t.byte);
                 self.nfa.states[t.next].fail = fail;
                 self.nfa.copy_matches(fail, t.next)?;
-            }
-            // If the start state is a match state, then this automaton can
-            // match the empty string. This implies all states are match states
-            // since every position matches the empty string, so copy the
-            // matches from the start state to every state. Strictly speaking,
-            // this is only necessary for overlapping matches since each
-            // non-empty non-start match state needs to report empty matches
-            // in addition to its own. For the non-overlapping case, such
-            // states only report the first match, which is never empty since
-            // it isn't a start state.
-            if !is_leftmost {
-                self.nfa
-                    .copy_matches(self.nfa.special.start_unanchored_id, id)?;
             }
         }
         Ok(())
