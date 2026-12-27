@@ -1429,10 +1429,18 @@ fn try_find_overlapping_fwd<A: Automaton + ?Sized>(
     if input.is_done() {
         return Ok(());
     }
-    // Searching with a pattern ID is always anchored, so we should only ever
-    // use a prefilter when no pattern ID is given.
-    if aut.prefilter().is_some() && !input.get_anchored().is_anchored() {
-        let pre = aut.prefilter().unwrap();
+    if input.get_anchored().is_anchored() {
+        // As in try_find_fwd_imp, ignore suffix matches inherited via
+        // failure transitions. Resume the search so we also check any
+        // remaining matches at the same position.
+        loop {
+            try_find_overlapping_fwd_imp(aut, input, None, state)?;
+            match state.mat {
+                Some(m) if m.start() != input.start() => state.mat = None,
+                _ => return Ok(()),
+            }
+        }
+    } else if let Some(pre) = aut.prefilter() {
         try_find_overlapping_fwd_imp(aut, input, Some(pre), state)
     } else {
         try_find_overlapping_fwd_imp(aut, input, None, state)
