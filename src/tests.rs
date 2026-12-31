@@ -1662,3 +1662,38 @@ fn regression_stream_rare_byte_prefilter() {
 
     run().unwrap()
 }
+
+// See: https://github.com/BurntSushi/aho-corasick/issues/200
+#[cfg(feature = "std")]
+#[test]
+fn regression_stream_retry_interrupted() {
+    use std::io::{ErrorKind, Read};
+
+    struct InterruptedOnce<'a> {
+        data: &'a [u8],
+        interrupted: bool,
+    }
+
+    impl Read for InterruptedOnce<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(ErrorKind::Interrupted.into());
+            }
+            self.data.read(buf)
+        }
+    }
+
+    let ac = AhoCorasick::new(["foo"]).unwrap();
+    let reader = || InterruptedOnce { data: b"a foo b", interrupted: false };
+
+    let matches: Vec<_> = ac
+        .stream_find_iter(reader())
+        .map(|result| result.unwrap().range())
+        .collect();
+    assert_eq!(matches, [2..5]);
+
+    let mut out = Vec::new();
+    ac.try_stream_replace_all(reader(), &mut out, &["bar"]).unwrap();
+    assert_eq!(out, b"a bar b");
+}
