@@ -92,7 +92,13 @@ impl Buffer {
     ) -> std::io::Result<bool> {
         let mut readany = false;
         loop {
-            let readlen = rdr.read(self.free_buffer())?;
+            let readlen = match rdr.read(self.free_buffer()) {
+                Ok(n) => n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             if readlen == 0 {
                 return Ok(readany);
             }
